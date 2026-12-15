@@ -1,0 +1,14 @@
+target/
+**/target/
+logs/
+**/logs/
+*.log
+.metadata/
+.classpath
+.project
+.settings/
+**/.classpath
+**/.project
+**/.settings/
+.idea/
+*.iml
