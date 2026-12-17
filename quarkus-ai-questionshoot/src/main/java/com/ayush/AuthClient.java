@@ -7,14 +7,21 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
 import org.eclipse.microprofile.rest.client.inject.RegisterRestClient;
 
+import java.time.LocalDateTime;
+
 @RegisterRestClient(configKey = "auth-service")
 @Path("/api/auth")
 public interface AuthClient {
 
+    record ValidationResponse(
+            Long userId,
+            String username,
+            String sessionId,
+            LocalDateTime sessionStartedAt
+    ) {}
+
     @GET
     @Path("/validate")
     @Produces(MediaType.APPLICATION_JSON)
-    UserValidationResponse validate(@HeaderParam("Authorization") String authHeader);
-
-    record UserValidationResponse(Long userId, String username) {}
+    ValidationResponse validate(@HeaderParam("Authorization") String authHeader);
 }

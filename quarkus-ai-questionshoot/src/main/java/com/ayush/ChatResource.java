@@ -8,11 +8,12 @@ import jakarta.ws.rs.core.Response;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.jboss.logging.Logger;
 
+import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Map;
 
 @Path("/api/chat")
 @Produces(MediaType.APPLICATION_JSON)
+@Consumes(MediaType.APPLICATION_JSON)
 public class ChatResource {
 
     private static final Logger LOG = Logger.getLogger(ChatResource.class);
@@ -21,143 +22,207 @@ public class ChatResource {
     AssistantService assistant;
 
     @Inject
-    ChatHistoryRepository historyRepository;
+    ChatSessionRepository sessionRepository;
 
     @Inject
     @RestClient
     AuthClient authClient;
 
-    // Helper method: Bearer token ko Auth Service se validate karke userId nikalega
-    private Long validateAndGetUserId(String authHeader) {
+    public record AskRequest(String question, String assumedAnswer) {}
+    public record MessageResponse(String message) {}
+    public record ChatEntryResponse(
+            Long messageId,
+            String sessionId,
+            String question,
+            String assumedAnswer,
+            int scoreOutOf10,
+            String feedback,
+            String expectedResult,
+            LocalDateTime askedAt
+    ) {}
+    public record SessionDetailResponse(
+            String sessionId,
+            Long userId,
+            String username,
+            LocalDateTime sessionStartedAt,
+            List<ChatEntryResponse> messages
+    ) {}
+
+    private AuthClient.ValidationResponse validateUser(String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            LOG.warn("Unauthorized request: Missing or invalid Authorization Bearer header");
             throw new WebApplicationException(
                     Response.status(Response.Status.UNAUTHORIZED)
-                            .entity(Map.of("error", "Authorization Bearer token is missing"))
+                            .entity(new MessageResponse("Authorization Bearer token is missing"))
                             .build()
             );
         }
         try {
-            AuthClient.UserValidationResponse user = authClient.validate(authHeader);
-            if (user == null || user.userId() == null) {
-                LOG.warn("Token validation returned null user or userId");
-                throw new WebApplicationException(Response.Status.UNAUTHORIZED);
+            AuthClient.ValidationResponse user = authClient.validate(authHeader);
+            if (user == null || user.userId() == null || user.sessionId() == null) {
+                throw new WebApplicationException(
+                        Response.status(Response.Status.UNAUTHORIZED)
+                                .entity(new MessageResponse("Invalid session or token"))
+                                .build()
+                );
             }
-            LOG.debugf("Token validated successfully for userId=%d", user.userId());
-            return user.userId();
+            return user;
         } catch (WebApplicationException e) {
             throw e;
         } catch (Exception e) {
-            LOG.errorf("Token validation failed via Auth Service: %s", e.getMessage());
+            LOG.errorf("Token validation failed: %s", e.getMessage());
             throw new WebApplicationException(
                     Response.status(Response.Status.UNAUTHORIZED)
-                            .entity(Map.of("error", "Invalid or expired token"))
+                            .entity(new MessageResponse("Invalid or expired token"))
                             .build()
             );
         }
     }
 
-    // 1. ASK AI & SAVE TO POSTGRESQL (User-Specific)
+    private ChatEntryResponse toEntryResponse(ChatMessage msg) {
+        return new ChatEntryResponse(
+                msg.id,
+                msg.session.sessionId,
+                msg.question,
+                msg.assumedAnswer,
+                msg.scoreOutOf10,
+                msg.feedback,
+                msg.expectedResult,
+                msg.askedAt
+        );
+    }
+
+    private SessionDetailResponse toSessionResponse(ChatSession session) {
+        List<ChatEntryResponse> entryList = session.messages.stream()
+                .map(this::toEntryResponse)
+                .toList();
+        return new SessionDetailResponse(
+                session.sessionId,
+                session.userId,
+                session.username,
+                session.startedAt,
+                entryList
+        );
+    }
+
     @POST
     @Path("/ask")
-    @Consumes(MediaType.TEXT_PLAIN)
-    public Response askAndSave(
+    @Transactional
+    public Response askAndEvaluate(
             @HeaderParam("Authorization") String authHeader,
-            String prompt) {
+            AskRequest req) {
 
-        Long userId = validateAndGetUserId(authHeader);
+        AuthClient.ValidationResponse user = validateUser(authHeader);
 
-        if (prompt == null || prompt.isBlank()) {
-            LOG.warnf("User userId=%d sent an empty or blank prompt", userId);
+        if (req == null || req.question() == null || req.question().isBlank()
+                || req.assumedAnswer() == null || req.assumedAnswer().isBlank()) {
             return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("error", "Prompt cannot be empty"))
+                    .entity(new MessageResponse("Both question and assumedAnswer are required"))
                     .build();
         }
 
-        String cleanPrompt = prompt.trim();
-        LOG.infof("User userId=%d asked: '%s' | Calling Ollama...", userId, cleanPrompt);
+        String cleanQuestion = req.question().trim();
+        String cleanAssumed = req.assumedAnswer().trim();
 
-        long startTime = System.currentTimeMillis();
-        String aiResponse = assistant.chat(cleanPrompt);
-        long timeTaken = System.currentTimeMillis() - startTime;
+        LOG.infof("Evaluating for userId=%d, sessionId=%s", user.userId(), user.sessionId());
+        AssistantService.EvaluationResult eval = assistant.evaluate(cleanQuestion, cleanAssumed);
 
-        LOG.infof("Ollama generated reply for userId=%d in %d ms", userId, timeTaken);
+        ChatSession session = sessionRepository.findById(user.sessionId());
+        if (session == null) {
+            session = new ChatSession();
+            session.sessionId = user.sessionId();
+            session.userId = user.userId();
+            session.username = user.username();
+            session.startedAt = user.sessionStartedAt() != null
+                    ? user.sessionStartedAt()
+                    : LocalDateTime.now();
+            sessionRepository.persist(session);
+        }
 
-        ChatHistory saved = historyRepository.saveChat(userId, cleanPrompt, aiResponse);
-        LOG.infof("Chat saved in PostgreSQL with id=%d for userId=%d", saved.id, userId);
+        ChatMessage message = new ChatMessage();
+        message.session = session;
+        message.question = cleanQuestion;
+        message.assumedAnswer = cleanAssumed;
+        message.scoreOutOf10 = eval.scoreOutOf10() != null ? eval.scoreOutOf10() : 0;
+message.feedback = eval.feedback() != null ? eval.feedback() : "Evaluation feedback unavailable.";
+message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() : "";
+        session.messages.add(message);
+
+        sessionRepository.flush();
 
         return Response.status(Response.Status.CREATED)
-                .entity(Map.of(
-                        "id", saved.id,
-                        "userId", saved.userId,
-                        "question", saved.question,
-                        "answer", saved.answer
-                ))
+                .entity(toEntryResponse(message))
                 .build();
     }
 
-    // 2. GET ALL HISTORY OF LOGGED-IN USER (Newest First)
     @GET
-    @Path("/history")
-    public List<ChatHistory> getAll(@HeaderParam("Authorization") String authHeader) {
-        Long userId = validateAndGetUserId(authHeader);
-        LOG.infof("Fetching all chat history for userId=%d", userId);
-        return historyRepository.findAllByUserNewestFirst(userId);
+    @Path("/sessions")
+    public List<SessionDetailResponse> getAllSessions(@HeaderParam("Authorization") String authHeader) {
+        AuthClient.ValidationResponse user = validateUser(authHeader);
+        return sessionRepository.findAllByUserNewestFirst(user.userId()).stream()
+                .map(this::toSessionResponse)
+                .toList();
     }
 
-    // 3. GET SINGLE CHAT BY ID (Only if it belongs to logged-in user)
     @GET
-    @Path("/history/{id}")
-    public Response getById(
-            @HeaderParam("Authorization") String authHeader,
-            @PathParam("id") Long id) {
-
-        Long userId = validateAndGetUserId(authHeader);
-        LOG.infof("User userId=%d requested chat history id=%d", userId, id);
-        ChatHistory record = historyRepository.findByIdAndUser(id, userId);
-
-        if (record == null) {
-            LOG.warnf("Chat history id=%d not found or does not belong to userId=%d", id, userId);
+    @Path("/sessions/current")
+    public Response getCurrentSession(@HeaderParam("Authorization") String authHeader) {
+        AuthClient.ValidationResponse user = validateUser(authHeader);
+        ChatSession session = sessionRepository.findBySessionIdAndUser(user.sessionId(), user.userId());
+        if (session == null) {
             return Response.status(Response.Status.NOT_FOUND)
-                    .entity(Map.of("error", "Chat history not found with id: " + id))
+                    .entity(new MessageResponse("No questions asked in current session yet"))
                     .build();
         }
-        return Response.ok(record).build();
+        return Response.ok(toSessionResponse(session)).build();
     }
 
-    // 4. DELETE SINGLE CHAT BY ID (Only if it belongs to logged-in user)
-    @DELETE
-    @Path("/history/{id}")
-    @Transactional
-    public Response deleteById(
+    @GET
+    @Path("/sessions/{sessionId}")
+    public Response getSessionById(
             @HeaderParam("Authorization") String authHeader,
-            @PathParam("id") Long id) {
+            @PathParam("sessionId") String sessionId) {
 
-        Long userId = validateAndGetUserId(authHeader);
-        boolean deleted = historyRepository.deleteByIdAndUser(id, userId);
-
-        if (!deleted) {
-            LOG.warnf("Delete failed: Chat history id=%d not found for userId=%d", id, userId);
+        AuthClient.ValidationResponse user = validateUser(authHeader);
+        ChatSession session = sessionRepository.findBySessionIdAndUser(sessionId, user.userId());
+        if (session == null) {
             return Response.status(Response.Status.NOT_FOUND)
-                    .entity(Map.of("error", "Chat history not found with id: " + id))
+                    .entity(new MessageResponse("Session not found: " + sessionId))
                     .build();
         }
-        LOG.infof("User userId=%d deleted chat history id=%d", userId, id);
-        return Response.ok(Map.of("message", "Chat history deleted successfully", "id", id)).build();
+        return Response.ok(toSessionResponse(session)).build();
     }
 
-    // 5. DELETE ALL HISTORY OF LOGGED-IN USER
     @DELETE
-    @Path("/history")
+    @Path("/sessions/{sessionId}")
     @Transactional
-    public Response deleteAll(@HeaderParam("Authorization") String authHeader) {
-        Long userId = validateAndGetUserId(authHeader);
-        long deletedCount = historyRepository.deleteAllByUser(userId);
-        LOG.infof("User userId=%d cleared all chat history (deletedCount=%d)", userId, deletedCount);
+    public Response deleteSession(
+            @HeaderParam("Authorization") String authHeader,
+            @PathParam("sessionId") String sessionId) {
 
-        return Response.ok(Map.of(
-                "message", "All your chat history deleted",
-                "deletedCount", deletedCount
-        )).build();
+        AuthClient.ValidationResponse user = validateUser(authHeader);
+        ChatSession session = sessionRepository.findBySessionIdAndUser(sessionId, user.userId());
+        if (session == null) {
+            return Response.status(Response.Status.NOT_FOUND)
+                    .entity(new MessageResponse("Session not found: " + sessionId))
+                    .build();
+        }
+        sessionRepository.delete(session);
+        return Response.ok(new MessageResponse("Session deleted successfully")).build();
     }
+@DELETE
+    @Path("/sessions")
+    @Transactional
+    public Response deleteAllSessions(@HeaderParam("Authorization") String authHeader) {
+        AuthClient.ValidationResponse user = validateUser(authHeader);
+        List<ChatSession> sessions = sessionRepository.findAllByUserNewestFirst(user.userId());
+        if (sessions.isEmpty()) {
+            return Response.status(Response.Status.NOT_FOUND)
+                    .entity(new MessageResponse("No sessions found to delete"))
+                    .build();
+        }
+        sessions.forEach(sessionRepository::delete);
+        return Response.ok(new MessageResponse("All chat history deleted successfully")).build();
+    }
+
+
 }
