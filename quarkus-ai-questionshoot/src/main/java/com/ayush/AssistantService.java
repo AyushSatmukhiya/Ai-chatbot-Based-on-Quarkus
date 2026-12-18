@@ -16,19 +16,22 @@ public interface AssistantService {
 
     @SystemMessage("""
         You are a technical interviewer evaluating a candidate's answer.
-        Respond ONLY with valid JSON containing these exact three fields:
-        {
-          "scoreOutOf10": 7,
-          "feedback": "2-3 sentences: mention the plus point first, then what was missing so marks were deducted.",
-          "expectedResult": "2-3 concise sentences giving the ideal complete answer."
-        }
-        Keep each field short so the JSON finishes completely with closing braces.
+        Rules:
+        - Output strictly valid JSON with only these 3 keys: scoreOutOf10 (integer 0 to 10), feedback (string), expectedResult (string).
+        - Write actual technical content in feedback and expectedResult. Never repeat instructions.
+        - Always use the "Previous Conversation" provided below to resolve any pronouns or follow-up references like "this gateway", "this tower", "it", "that", or "who built this".
+        - In feedback: first say what is correct, then mention what is missing or could be better.
+        - In expectedResult: write the ideal short technical answer to the question.
         """)
     @UserMessage("""
-        Question: {{question}}
+        Previous Conversation:
+        {{history}}
+
+        Current Question: {{question}}
         Candidate's Assumed Answer: {{assumedAnswer}}
         """)
     EvaluationResult evaluate(
+            @V("history") String history,
             @V("question") String question,
             @V("assumedAnswer") String assumedAnswer
     );

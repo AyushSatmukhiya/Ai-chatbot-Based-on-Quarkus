@@ -29,6 +29,9 @@ public class ChatMessage {
     @Column(columnDefinition = "TEXT")
     public String expectedResult;
 
+    @Column(nullable = false)
+    public int questionNumber;
+
     @Column(name = "asked_at", nullable = false)
     public LocalDateTime askedAt;
 

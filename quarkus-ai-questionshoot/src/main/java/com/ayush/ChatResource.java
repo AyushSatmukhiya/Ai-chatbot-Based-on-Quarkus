@@ -1,15 +1,26 @@
 package com.ayush;
 
-import jakarta.inject.Inject;
-import jakarta.transaction.Transactional;
-import jakarta.ws.rs.*;
-import jakarta.ws.rs.core.MediaType;
-import jakarta.ws.rs.core.Response;
+import java.time.LocalDateTime;
+import java.util.List;
+
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.jboss.logging.Logger;
 
-import java.time.LocalDateTime;
-import java.util.List;
+import jakarta.inject.Inject;
+import jakarta.transaction.Transactional;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.HeaderParam;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
 
 @Path("/api/chat")
 @Produces(MediaType.APPLICATION_JSON)
@@ -28,10 +39,24 @@ public class ChatResource {
     @RestClient
     AuthClient authClient;
 
-    public record AskRequest(String question, String assumedAnswer) {}
+    public record AskRequest(
+            @NotBlank(message = "Question is required")
+            String question,
+
+            @NotBlank(message = "Assumed answer is required")
+            String assumedAnswer
+    ) {}
+
     public record MessageResponse(String message) {}
+
+    public record AskResponse(
+            int scoreOutOf10,
+            String feedback,
+            String expectedResult
+    ) {}
+
     public record ChatEntryResponse(
-            Long messageId,
+            int questionNumber,
             String sessionId,
             String question,
             String assumedAnswer,
@@ -40,6 +65,7 @@ public class ChatResource {
             String expectedResult,
             LocalDateTime askedAt
     ) {}
+
     public record SessionDetailResponse(
             String sessionId,
             Long userId,
@@ -50,37 +76,26 @@ public class ChatResource {
 
     private AuthClient.ValidationResponse validateUser(String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            throw new WebApplicationException(
-                    Response.status(Response.Status.UNAUTHORIZED)
-                            .entity(new MessageResponse("Authorization Bearer token is missing"))
-                            .build()
-            );
+            throw new WebApplicationException("Authorization Bearer token is missing", Response.Status.UNAUTHORIZED);
         }
         try {
             AuthClient.ValidationResponse user = authClient.validate(authHeader);
             if (user == null || user.userId() == null || user.sessionId() == null) {
-                throw new WebApplicationException(
-                        Response.status(Response.Status.UNAUTHORIZED)
-                                .entity(new MessageResponse("Invalid session or token"))
-                                .build()
-                );
+                throw new WebApplicationException("Invalid session or token", Response.Status.UNAUTHORIZED);
             }
             return user;
         } catch (WebApplicationException e) {
+            int code = e.getResponse() != null ? e.getResponse().getStatus() : 401;
+            if (code == 401) {
+                throw new WebApplicationException("Invalid or expired token", Response.Status.UNAUTHORIZED);
+            }
             throw e;
-        } catch (Exception e) {
-            LOG.errorf("Token validation failed: %s", e.getMessage());
-            throw new WebApplicationException(
-                    Response.status(Response.Status.UNAUTHORIZED)
-                            .entity(new MessageResponse("Invalid or expired token"))
-                            .build()
-            );
         }
     }
 
     private ChatEntryResponse toEntryResponse(ChatMessage msg) {
         return new ChatEntryResponse(
-                msg.id,
+                msg.questionNumber,
                 msg.session.sessionId,
                 msg.question,
                 msg.assumedAnswer,
@@ -109,23 +124,14 @@ public class ChatResource {
     @Transactional
     public Response askAndEvaluate(
             @HeaderParam("Authorization") String authHeader,
-            AskRequest req) {
+            @Valid AskRequest req) {
 
         AuthClient.ValidationResponse user = validateUser(authHeader);
-
-        if (req == null || req.question() == null || req.question().isBlank()
-                || req.assumedAnswer() == null || req.assumedAnswer().isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new MessageResponse("Both question and assumedAnswer are required"))
-                    .build();
-        }
 
         String cleanQuestion = req.question().trim();
         String cleanAssumed = req.assumedAnswer().trim();
 
-        LOG.infof("Evaluating for userId=%d, sessionId=%s", user.userId(), user.sessionId());
-        AssistantService.EvaluationResult eval = assistant.evaluate(cleanQuestion, cleanAssumed);
-
+        // 1. Pehle DB se session load/create karo taaki purani history mil sake
         ChatSession session = sessionRepository.findById(user.sessionId());
         if (session == null) {
             session = new ChatSession();
@@ -138,19 +144,49 @@ public class ChatResource {
             sessionRepository.persist(session);
         }
 
+        // 2. Last 3 messages se historyText banao
+        StringBuilder historyBuilder = new StringBuilder();
+        List<ChatMessage> existing = session.messages;
+        if (existing != null && !existing.isEmpty()) {
+            int start = Math.max(0, existing.size() - 3);
+            for (int i = start; i < existing.size(); i++) {
+                ChatMessage prev = existing.get(i);
+                historyBuilder.append("Q").append(prev.questionNumber).append(": ")
+                        .append(prev.question).append("\n")
+                        .append("Expected Answer: ").append(prev.expectedResult).append("\n");
+            }
+        }
+        String historyText = historyBuilder.length() > 0
+                ? historyBuilder.toString()
+                : "None (this is the first question in the session).";
+
+        // 3. Ab historyText ke saath AI ko call karo
+        LOG.infof("Evaluating for userId=%d, sessionId=%s", user.userId(), user.sessionId());
+        AssistantService.EvaluationResult eval = assistant.evaluate(
+                historyText,
+                cleanQuestion,
+                cleanAssumed
+        );
+
+        // 4. Naya message DB me save karo
         ChatMessage message = new ChatMessage();
         message.session = session;
+        message.questionNumber = session.messages.size() + 1;
         message.question = cleanQuestion;
         message.assumedAnswer = cleanAssumed;
         message.scoreOutOf10 = eval.scoreOutOf10() != null ? eval.scoreOutOf10() : 0;
-message.feedback = eval.feedback() != null ? eval.feedback() : "Evaluation feedback unavailable.";
-message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() : "";
+        message.feedback = eval.feedback() != null ? eval.feedback() : "Evaluation feedback unavailable.";
+        message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() : "";
         session.messages.add(message);
 
         sessionRepository.flush();
 
         return Response.status(Response.Status.CREATED)
-                .entity(toEntryResponse(message))
+                .entity(new AskResponse(
+                        message.scoreOutOf10,
+                        message.feedback,
+                        message.expectedResult
+                ))
                 .build();
     }
 
@@ -169,9 +205,7 @@ message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() :
         AuthClient.ValidationResponse user = validateUser(authHeader);
         ChatSession session = sessionRepository.findBySessionIdAndUser(user.sessionId(), user.userId());
         if (session == null) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new MessageResponse("No questions asked in current session yet"))
-                    .build();
+            throw new WebApplicationException("No questions asked in current session yet", Response.Status.NOT_FOUND);
         }
         return Response.ok(toSessionResponse(session)).build();
     }
@@ -185,9 +219,7 @@ message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() :
         AuthClient.ValidationResponse user = validateUser(authHeader);
         ChatSession session = sessionRepository.findBySessionIdAndUser(sessionId, user.userId());
         if (session == null) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new MessageResponse("Session not found: " + sessionId))
-                    .build();
+            throw new WebApplicationException("Session not found: " + sessionId, Response.Status.NOT_FOUND);
         }
         return Response.ok(toSessionResponse(session)).build();
     }
@@ -202,27 +234,22 @@ message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() :
         AuthClient.ValidationResponse user = validateUser(authHeader);
         ChatSession session = sessionRepository.findBySessionIdAndUser(sessionId, user.userId());
         if (session == null) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new MessageResponse("Session not found: " + sessionId))
-                    .build();
+            throw new WebApplicationException("Session not found: " + sessionId, Response.Status.NOT_FOUND);
         }
         sessionRepository.delete(session);
         return Response.ok(new MessageResponse("Session deleted successfully")).build();
     }
-@DELETE
+
+    @DELETE
     @Path("/sessions")
     @Transactional
     public Response deleteAllSessions(@HeaderParam("Authorization") String authHeader) {
         AuthClient.ValidationResponse user = validateUser(authHeader);
         List<ChatSession> sessions = sessionRepository.findAllByUserNewestFirst(user.userId());
         if (sessions.isEmpty()) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new MessageResponse("No sessions found to delete"))
-                    .build();
+            throw new WebApplicationException("No sessions found to delete", Response.Status.NOT_FOUND);
         }
         sessions.forEach(sessionRepository::delete);
         return Response.ok(new MessageResponse("All chat history deleted successfully")).build();
     }
-
-
 }

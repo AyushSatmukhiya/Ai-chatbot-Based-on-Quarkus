@@ -3,13 +3,18 @@ package org.ayush;
 import io.quarkus.elytron.security.common.BcryptUtil;
 import jakarta.inject.Inject;
 import jakarta.transaction.Transactional;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
-import java.util.concurrent.ThreadLocalRandom;
+
 import java.time.LocalDateTime;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Path("/api/auth")
 @Consumes(MediaType.APPLICATION_JSON)
@@ -21,7 +26,31 @@ public class AuthResource {
     @Inject
     UserRepository userRepository;
 
-    public record AuthRequest(String username, String password) {}
+    public record RegisterRequest(
+            @NotBlank(message = "Username is required")
+            @Pattern(
+                    regexp = "^[a-zA-Z]+[1-9]{4}$",
+                    message = "Username must contain letters followed by 4 digits (1-9, no 0 or spaces)"
+            )
+            String username,
+
+            @NotBlank(message = "Password is required")
+            @Size(min = 8, message = "Password must be at least 8 characters long")
+            @Pattern(
+                    regexp = ".*[^a-zA-Z0-9\\s].*",
+                    message = "Password must contain at least one special character"
+            )
+            String password
+    ) {}
+
+    public record AuthRequest(
+            @NotBlank(message = "Username is required")
+            String username,
+
+            @NotBlank(message = "Password is required")
+            String password
+    ) {}
+
     public record MessageResponse(String message) {}
     public record RegisterResponse(String message, Long userId, String username) {}
     public record LoginResponse(
@@ -43,23 +72,17 @@ public class AuthResource {
     @POST
     @Path("/register")
     @Transactional
-    public Response register(AuthRequest req) {
-        if (req == null || req.username() == null || req.username().isBlank()
-                || req.password() == null || req.password().isBlank()) {
-            LOG.warn("Registration failed: Missing username or password");
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new MessageResponse("Username and password are required"))
-                    .build();
-        }
-
+    public Response register(@Valid RegisterRequest req) {
         String cleanUsername = req.username().trim();
+        String normalizedUsername = cleanUsername.replaceAll("\\s+", "").toLowerCase();
+
         LOG.infof("Registration attempt for username='%s'", cleanUsername);
 
-        if (userRepository.findByUsername(cleanUsername) != null) {
+        User existing = userRepository.find("LOWER(REPLACE(username, ' ', '')) = ?1", normalizedUsername)
+                .firstResult();
+        if (existing != null) {
             LOG.warnf("Registration conflict: Username '%s' already exists", cleanUsername);
-            return Response.status(Response.Status.CONFLICT)
-                    .entity(new MessageResponse("Username already exists"))
-                    .build();
+            throw new WebApplicationException("Username already exists (case ignored)", Response.Status.CONFLICT);
         }
 
         User user = new User();
@@ -77,23 +100,14 @@ public class AuthResource {
     @POST
     @Path("/login")
     @Transactional
-    public Response login(AuthRequest req) {
-        if (req == null || req.username() == null || req.password() == null) {
-            LOG.warn("Login failed: Missing username or password in request");
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(new MessageResponse("Username and password are required"))
-                    .build();
-        }
-
+    public Response login(@Valid AuthRequest req) {
         String cleanUsername = req.username().trim();
         LOG.infof("Login attempt for username='%s'", cleanUsername);
 
-        User user = userRepository.findByUsername(cleanUsername);
+        User user = userRepository.find("LOWER(username) = ?1", cleanUsername.toLowerCase()).firstResult();
         if (user == null || !BcryptUtil.matches(req.password(), user.password)) {
             LOG.warnf("Login unauthorized: Invalid credentials for username='%s'", cleanUsername);
-            return Response.status(Response.Status.UNAUTHORIZED)
-                    .entity(new MessageResponse("Invalid username or password"))
-                    .build();
+            throw new WebApplicationException("Invalid username or password", Response.Status.UNAUTHORIZED);
         }
 
         user.authToken = UUID.randomUUID().toString();
@@ -121,9 +135,7 @@ public class AuthResource {
     public Response validateToken(@HeaderParam("Authorization") String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
             LOG.warn("Token validation failed: Missing or malformed Bearer header");
-            return Response.status(Response.Status.UNAUTHORIZED)
-                    .entity(new MessageResponse("Missing Bearer token"))
-                    .build();
+            throw new WebApplicationException("Missing Bearer token", Response.Status.UNAUTHORIZED);
         }
 
         String token = authHeader.substring(7).trim();
@@ -131,9 +143,7 @@ public class AuthResource {
 
         if (user == null || user.tokenExpiry == null || user.tokenExpiry.isBefore(LocalDateTime.now())) {
             LOG.warn("Token validation failed: Token is invalid or expired");
-            return Response.status(Response.Status.UNAUTHORIZED)
-                    .entity(new MessageResponse("Token is invalid or expired"))
-                    .build();
+            throw new WebApplicationException("Token is invalid or expired", Response.Status.UNAUTHORIZED);
         }
 
         return Response.ok(new ValidationResponse(
@@ -149,9 +159,7 @@ public class AuthResource {
     @Transactional
     public Response logout(@HeaderParam("Authorization") String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            return Response.status(Response.Status.UNAUTHORIZED)
-                    .entity(new MessageResponse("Missing Bearer token"))
-                    .build();
+            throw new WebApplicationException("Missing Bearer token", Response.Status.UNAUTHORIZED);
         }
 
         String token = authHeader.substring(7).trim();
