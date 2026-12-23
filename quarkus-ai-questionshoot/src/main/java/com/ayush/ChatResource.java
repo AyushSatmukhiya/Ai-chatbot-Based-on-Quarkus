@@ -272,4 +272,80 @@ public class ChatResource {
         sessions.forEach(sessionRepository::delete);
         return Response.ok(new MessageResponse("All chat history deleted successfully")).build();
     }
+
+    @POST
+    @Path("/sessions/{sessionId}/ask")
+    @Transactional
+    public Response askInExistingSession(
+            @HeaderParam("Authorization") String authHeader,
+            @PathParam("sessionId") String targetSessionId,
+            @Valid AskRequest req) {
+
+        AuthClient.ValidationResponse user = validateUser(authHeader);
+
+        // 1. Check karo ki ye sessionId exist karta hai aur isi user ka hai
+        ChatSession session = sessionRepository.findBySessionIdAndUser(targetSessionId, user.userId());
+        if (session == null) {
+            throw new WebApplicationException(
+                    "Session not found for this user: " + targetSessionId,
+                    Response.Status.NOT_FOUND
+            );
+        }
+
+        String cleanQuestion = req.question().trim();
+        String cleanAssumed = req.assumedAnswer().trim();
+
+        // 2. targetSessionId pass karo as @MemoryId -> ChatMemoryConfig DB se last 6 Q&A utha lega
+        LOG.infof("Resuming sessionId=%s for userId=%d", targetSessionId, user.userId());
+        String rawResponse = assistant.evaluate(
+                targetSessionId,
+                cleanQuestion,
+                cleanAssumed
+        );
+
+        String cleanedJson = rawResponse != null
+                ? rawResponse
+                    .replace("```json", "")
+                    .replace("```", "")
+                    .replace("\r", " ")
+                    .replace("\n", " ")
+                    .trim()
+                : "";
+
+        AssistantService.EvaluationResult eval;
+        try {
+            eval = objectMapper.readValue(cleanedJson, AssistantService.EvaluationResult.class);
+        } catch (Exception e) {
+            LOG.errorf("Failed to parse AI JSON response: %s", rawResponse);
+            throw new WebApplicationException(
+                    "Invalid JSON returned by AI model",
+                    Response.Status.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // 3. Usi purane session me naya question save karo
+        ChatMessage message = new ChatMessage();
+        message.session = session;
+        message.questionNumber = session.messages.size() + 1;
+        message.question = cleanQuestion;
+        message.assumedAnswer = cleanAssumed;
+        message.scoreOutOf10 = eval.scoreOutOf10() != null ? eval.scoreOutOf10() : 0;
+        message.feedback = eval.feedback() != null
+                ? cleanText(eval.feedback())
+                : "Evaluation feedback unavailable.";
+        message.expectedResult = eval.expectedResult() != null
+                ? cleanText(eval.expectedResult())
+                : "";
+        session.messages.add(message);
+
+        sessionRepository.flush();
+
+        return Response.status(Response.Status.CREATED)
+                .entity(new AskResponse(
+                        message.scoreOutOf10,
+                        message.feedback,
+                        message.expectedResult
+                ))
+                .build();
+    }
 }
