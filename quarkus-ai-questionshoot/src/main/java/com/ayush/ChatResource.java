@@ -6,6 +6,8 @@ import java.util.List;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.jboss.logging.Logger;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import jakarta.inject.Inject;
 import jakarta.transaction.Transactional;
 import jakarta.validation.Valid;
@@ -28,6 +30,8 @@ import jakarta.ws.rs.core.Response;
 public class ChatResource {
 
     private static final Logger LOG = Logger.getLogger(ChatResource.class);
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Inject
     AssistantService assistant;
@@ -73,6 +77,13 @@ public class ChatResource {
             LocalDateTime sessionStartedAt,
             List<ChatEntryResponse> messages
     ) {}
+
+    private String cleanText(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.replaceAll("\\s+", " ").trim();
+    }
 
     private AuthClient.ValidationResponse validateUser(String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
@@ -131,7 +142,7 @@ public class ChatResource {
         String cleanQuestion = req.question().trim();
         String cleanAssumed = req.assumedAnswer().trim();
 
-        // 1. Pehle DB se session load/create karo taaki purani history mil sake
+        // 1. Pehle DB se session load/create karo taaki chat history save ho sake
         ChatSession session = sessionRepository.findById(user.sessionId());
         if (session == null) {
             session = new ChatSession();
@@ -144,39 +155,48 @@ public class ChatResource {
             sessionRepository.persist(session);
         }
 
-        // 2. Last 3 messages se historyText banao
-        StringBuilder historyBuilder = new StringBuilder();
-        List<ChatMessage> existing = session.messages;
-        if (existing != null && !existing.isEmpty()) {
-            int start = Math.max(0, existing.size() - 3);
-            for (int i = start; i < existing.size(); i++) {
-                ChatMessage prev = existing.get(i);
-                historyBuilder.append("Q").append(prev.questionNumber).append(": ")
-                        .append(prev.question).append("\n")
-                        .append("Expected Answer: ").append(prev.expectedResult).append("\n");
-            }
-        }
-        String historyText = historyBuilder.length() > 0
-                ? historyBuilder.toString()
-                : "None (this is the first question in the session).";
-
-        // 3. Ab historyText ke saath AI ko call karo
+        // 2. Manual historyBuilder hata diya — ab @MemoryId sliding window khud handle karega
+        // 3. String return hoga taaki @UserMessage bilkul clean rahe
         LOG.infof("Evaluating for userId=%d, sessionId=%s", user.userId(), user.sessionId());
-        AssistantService.EvaluationResult eval = assistant.evaluate(
-                historyText,
+        String rawResponse = assistant.evaluate(
+                user.sessionId(),
                 cleanQuestion,
                 cleanAssumed
         );
 
-        // 4. Naya message DB me save karo
+        String cleanedJson = rawResponse != null
+        ? rawResponse
+            .replace("```json", "")
+            .replace("```", "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .trim()
+        : "";
+
+        AssistantService.EvaluationResult eval;
+        try {
+            eval = objectMapper.readValue(cleanedJson, AssistantService.EvaluationResult.class);
+        } catch (Exception e) {
+            LOG.errorf("Failed to parse AI JSON response: %s", rawResponse);
+            throw new WebApplicationException(
+                    "Invalid JSON returned by AI model",
+                    Response.Status.INTERNAL_SERVER_ERROR
+            );
+        }
+
+        // 4. \n, \t aur extra spaces saaf karke DB me save karo
         ChatMessage message = new ChatMessage();
         message.session = session;
         message.questionNumber = session.messages.size() + 1;
         message.question = cleanQuestion;
         message.assumedAnswer = cleanAssumed;
         message.scoreOutOf10 = eval.scoreOutOf10() != null ? eval.scoreOutOf10() : 0;
-        message.feedback = eval.feedback() != null ? eval.feedback() : "Evaluation feedback unavailable.";
-        message.expectedResult = eval.expectedResult() != null ? eval.expectedResult() : "";
+        message.feedback = eval.feedback() != null
+                ? cleanText(eval.feedback())
+                : "Evaluation feedback unavailable.";
+        message.expectedResult = eval.expectedResult() != null
+                ? cleanText(eval.expectedResult())
+                : "";
         session.messages.add(message);
 
         sessionRepository.flush();

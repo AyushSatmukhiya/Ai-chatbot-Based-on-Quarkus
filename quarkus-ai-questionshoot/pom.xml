@@ -50,15 +50,15 @@
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-hibernate-validator</artifactId>
         </dependency>
-        <!-- Ise hata do -->
-<!--
-<dependency>
+
+
+<!-- <dependency>
     <groupId>io.quarkiverse.langchain4j</groupId>
     <artifactId>quarkus-langchain4j-ollama</artifactId>
-</dependency>
--->
+</dependency> -->
 
-<!-- Ise wapas add karo -->
+
+
 <dependency>
     <groupId>io.quarkiverse.langchain4j</groupId>
     <artifactId>quarkus-langchain4j-ai-gemini</artifactId>
