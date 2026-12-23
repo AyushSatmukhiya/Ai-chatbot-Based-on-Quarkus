@@ -52,17 +52,17 @@
         </dependency>
 
 
-<!-- <dependency>
-    <groupId>io.quarkiverse.langchain4j</groupId>
-    <artifactId>quarkus-langchain4j-ollama</artifactId>
-</dependency> -->
-
-
-
 <dependency>
     <groupId>io.quarkiverse.langchain4j</groupId>
-    <artifactId>quarkus-langchain4j-ai-gemini</artifactId>
+    <artifactId>quarkus-langchain4j-ollama</artifactId>
 </dependency>
+
+
+
+<!-- <dependency>
+    <groupId>io.quarkiverse.langchain4j</groupId>
+    <artifactId>quarkus-langchain4j-ai-gemini</artifactId>
+</dependency> -->
         <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-arc</artifactId>
