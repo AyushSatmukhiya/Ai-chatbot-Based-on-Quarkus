@@ -10,12 +10,21 @@ import jakarta.validation.constraints.Size;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import org.eclipse.microprofile.openapi.annotations.enums.SecuritySchemeType;
+import org.eclipse.microprofile.openapi.annotations.security.SecurityRequirement;
+import org.eclipse.microprofile.openapi.annotations.security.SecurityScheme;
 import org.jboss.logging.Logger;
 
 import java.time.LocalDateTime;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
+@SecurityScheme(
+    securitySchemeName = "BearerAuth",
+    type = SecuritySchemeType.HTTP,
+    scheme = "bearer",
+    bearerFormat = "UUID"
+)
 @Path("/api/auth")
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
@@ -132,6 +141,7 @@ public class AuthResource {
 
     @GET
     @Path("/validate")
+    @SecurityRequirement(name = "BearerAuth")
     public Response validateToken(@HeaderParam("Authorization") String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
             LOG.warn("Token validation failed: Missing or malformed Bearer header");
@@ -157,6 +167,7 @@ public class AuthResource {
     @POST
     @Path("/logout")
     @Transactional
+    @SecurityRequirement(name = "BearerAuth")
     public Response logout(@HeaderParam("Authorization") String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
             throw new WebApplicationException("Missing Bearer token", Response.Status.UNAUTHORIZED);
